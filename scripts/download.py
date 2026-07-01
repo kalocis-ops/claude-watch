@@ -59,6 +59,19 @@ def _pick_video(out_dir: Path) -> Path | None:
     return None
 
 
+# YouTube increasingly blocks the default web client (SABR streaming / "page
+# needs to be reloaded" / HTTP 403) unless a PO token is supplied. Falling back
+# to the mobile/TV player clients bypasses this without any login. We try each
+# in turn until a video file lands. Empty string = yt-dlp's default clients.
+_YT_CLIENT_STRATEGIES = [
+    "",
+    "youtube:player_client=android",
+    "youtube:player_client=ios",
+    "youtube:player_client=tv",
+    "youtube:player_client=web_safari",
+]
+
+
 def download_url(url: str, out_dir: Path) -> dict:
     if shutil.which("yt-dlp") is None:
         raise SystemExit("yt-dlp is not installed. Install with: brew install yt-dlp")
@@ -66,31 +79,44 @@ def download_url(url: str, out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     output_template = str(out_dir / "video.%(ext)s")
 
-    cmd = [
-        "yt-dlp",
-        "-N", "8",
-        "-f", "bv*[height<=720]+ba/b[height<=720]/bv+ba/b",
-        "--merge-output-format", "mp4",
-        "--write-info-json",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs", "en,en-US,en-GB,en-orig",
-        "--sub-format", "vtt",
-        "--convert-subs", "vtt",
-        "--no-playlist",
-        "--ignore-errors",
-        "-o", output_template,
-        "--",
-        url,
-    ]
+    def base_cmd(extractor_args: str) -> list[str]:
+        cmd = [
+            "yt-dlp",
+            "-N", "8",
+            "-f", "bv*[height<=720]+ba/b[height<=720]/bv+ba/b",
+            "--merge-output-format", "mp4",
+            "--write-info-json",
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-langs", "en,en-US,en-GB,en-orig",
+            "--sub-format", "vtt",
+            "--convert-subs", "vtt",
+            "--no-playlist",
+            "--ignore-errors",
+            "-o", output_template,
+        ]
+        if extractor_args:
+            cmd += ["--extractor-args", extractor_args]
+        cmd += ["--", url]
+        return cmd
 
     # yt-dlp may exit non-zero if a subtitle variant fails (e.g. 429) even when
     # the video itself downloaded fine. Treat "video file present" as success.
-    result = subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr)
-    video = _pick_video(out_dir)
+    result = None
+    video = None
+    for i, strategy in enumerate(_YT_CLIENT_STRATEGIES):
+        if strategy:
+            print(f"[watch] retrying yt-dlp with {strategy}…", file=sys.stderr)
+        result = subprocess.run(base_cmd(strategy), stdout=sys.stderr, stderr=sys.stderr)
+        video = _pick_video(out_dir)
+        if video is not None:
+            break
+
     if video is None:
         raise SystemExit(
-            f"yt-dlp did not produce a video file in {out_dir} (exit {result.returncode})"
+            f"yt-dlp did not produce a video file in {out_dir} "
+            f"(tried {len(_YT_CLIENT_STRATEGIES)} player clients; "
+            f"last exit {result.returncode if result else '?'})"
         )
 
     subtitle = _pick_subtitle(out_dir)
